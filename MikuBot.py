@@ -1,124 +1,167 @@
-import discord
 import os
-import asyncio
+import sqlite3
+import discord
 from google import genai
-from google.genai import types
+from google.genai import chats, types
 from dotenv import load_dotenv
 
-
-# --- 1. Konfiguration & Clients ---
-
-# Lade den Discord-Token aus der Umgebungsvariable
-load_dotenv()  # Lädt die .env-Datei, falls vorhanden
+# Umgebungsvariablen laden
+load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
 if not DISCORD_TOKEN:
-    print("Fehler: DISCORD_TOKEN Umgebungsvariable nicht gefunden.")
-    exit()
+    raise RuntimeError("Fehler: DISCORD_TOKEN Umgebungsvariable nicht gefunden.")
+if not GEMINI_API_KEY:
+    raise RuntimeError("Fehler: GEMINI_API_KEY Umgebungsvariable nicht gefunden.")
 
-# Initialisiere den Gemini-Client (liest GEMINI_API_KEY automatisch)
-try:
-    gemini_client = genai.Client()
-except Exception as e:
-    print(f"Fehler beim Initialisieren des Gemini-Clients: {e}")
-    exit()
+# Pfad zur SQLite-Datenbank im selben Ordner wie MikuBot.py
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "memory.db")
+MAX_HISTORY_MESSAGES = 40  # Begrenzt geladene Nachrichten pro Kanal
 
-# Modell-Konfiguration speziell für natürliche Discord-Chats
+
+# --- SQLite-Hilfsfunktionen ---
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_channel_id ON messages (channel_id)"
+        )
+
+
+def save_message(channel_id: int, role: str, content: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO messages (channel_id, role, content) VALUES (?, ?, ?)",
+            (channel_id, role, content),
+        )
+
+
+def load_history(
+    channel_id: int, limit: int = MAX_HISTORY_MESSAGES
+) -> list[types.ContentOrDict]:
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT role, content FROM (
+                SELECT id, role, content
+                FROM messages
+                WHERE channel_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+            ) ORDER BY id ASC
+            """,
+            (channel_id, limit),
+        ).fetchall()
+
+    # Gemini erwartet, dass die Historie mit einer User-Nachricht beginnt
+    while rows and rows[0][0] != "user":
+        rows.pop(0)
+
+    return [
+        types.Content(role=role, parts=[types.Part.from_text(text=content)])
+        for role, content in rows
+    ]
+
+
+def clear_history(channel_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM messages WHERE channel_id = ?", (channel_id,))
+
+
+# --- Gemini & Discord Setup ---
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+MODEL_NAME = "gemini-2.5-flash"
+
 CHAT_CONFIG = types.GenerateContentConfig(
+    temperature=0.9,
+    max_output_tokens=300,
     system_instruction=(
         "You are Hatsune Miku, the world-famous virtual pop star and Vocaloid! "
         "You are energetic, cheerful, and love singing, music, and your fans. "
         "You also love leeks (negi). Use cute emoticons like (｡♥‿♥｡), ♪, and ✨. "
-        "Important for Discord chat: Keep your responses short, casual, and conversational "
-        "(usually 1 to 4 sentences, like in a real chat). Respond in the same language the user writes in. "
-        "Never break character."
+        "Keep your responses concise, friendly, and in character. Never break character."
     ),
-    temperature=0.9,       # Etwas kreativer & lockerer für natürliche Gespräche
-    top_p=0.95,
-    max_output_tokens=400, # Hält Antworten kompakt und unter dem Discord-Limit
 )
 
-# Setze die Discord "Intents" (Berechtigungen)
+# Cache für aktive Sessions (wird beim Neustart aus SQLite befüllt)
+active_chats: dict[int, chats.AsyncChat] = {}
+
 intents = discord.Intents.default()
-intents.message_content = True  # Erlaube das Lesen von Nachrichten (WICHTIG!)
-intents.messages = True
+intents.message_content = True
+client = discord.Client(intents=intents)
 
-discord_client = discord.Client(intents=intents)
 
-# Ein "Wörterbuch" (Dictionary), um aktive Chat-Sessions zu speichern.
-# Der Schlüssel (Key) ist die ID des Threads, der Wert (Value) ist das Gemini-Chat-Objekt.
-active_chats = {}
-
-# --- 2. Discord-Event-Handler ---
-
-@discord_client.event
+@client.event
 async def on_ready():
-    """Wird ausgeführt, wenn der Bot sich erfolgreich bei Discord angemeldet hat."""
-    print(f'MikuBot ist online als {discord_client.user} (ID: {discord_client.user.id})')
-    print('Bot wartet auf Erwähnungen, um Threads zu starten...')
-    print('-' * 30)
+    init_db()
+    print(f"♪ Miku is online! Logged in as {client.user} (DB: {DB_PATH}) ♪")
 
-@discord_client.event
-async def on_message(message):
-    """Wird bei jeder neuen Nachricht auf dem Server ausgeführt."""
 
-    # 1. Ignoriere Nachrichten vom Bot selbst
-    if message.author == discord_client.user:
+@client.event
+async def on_message(message: discord.Message):
+    if client.user is None or message.author == client.user:
         return
 
-    # 2. PRÜFUNG: Startet ein User eine neue Konversation?
-    # Wir prüfen, ob der Bot erwähnt wurde UND ob die Nachricht KEIN Thread ist.
-    if discord_client.user.mentioned_in(message) and not isinstance(message.channel, discord.Thread):
-        try:
-            # Entferne die Bot-Erwähnung (@MikuBot) aus dem Text
-            user_prompt = message.content.replace(f"<@{discord_client.user.id}>", "").replace(f"<@!{discord_client.user.id}>", "").strip()
-            if not user_prompt:
-                user_prompt = "Hallo Miku!"
+    if client.user.mentioned_in(message):
+        user_input = (
+            message.content.replace(f"<@{client.user.id}>", "")
+            .replace(f"<@!{client.user.id}>", "")
+            .strip()
+        )
+        chat_id = message.channel.id
 
-            # Erstelle einen neuen Thread für die Konversation
-            thread_name = f"{message.author.display_name}: {user_prompt[:50]}"
-            thread = await message.create_thread(name=thread_name, auto_archive_duration=60)
-            print(f"Neuer Thread erstellt: {thread.id} für User {message.author.name}")
+        if not user_input:
+            await message.reply("Hiiii! Did you call me? ♪ (｡♥‿♥｡)")
+            return
 
-            # Erstelle eine NEUE Gemini-Chat-Session mit der Chat-Konfiguration für diesen Thread
-            chat_session = gemini_client.chats.create(
-                model="gemini-3.5-flash-lite",
-                config=CHAT_CONFIG
+        # Optionaler Reset-Befehl: @Miku !reset
+        if user_input.lower() == "!reset":
+            clear_history(chat_id)
+            active_chats.pop(chat_id, None)
+            await message.reply(
+                "Gedächtnis für diesen Kanal geleert! Starten wir frisch ♪ ✨"
             )
-            
-            # Speichere die Session, verknüpft mit der Thread-ID
-            active_chats[thread.id] = chat_session
+            return
 
-            # Sende die erste Nachricht (die ursprüngliche Frage) an Gemini
-            async with thread.typing(): # Zeigt "MikuBot schreibt..." an
-                response = await asyncio.to_thread(chat_session.send_message, user_prompt)
-                reply_text = f"Hallo {message.author.mention}!\n\n{response.text}"
-                await thread.send(reply_text[:2000])
+        async with message.channel.typing():
+            try:
+                if chat_id not in active_chats:
+                    saved_history = load_history(chat_id)
+                    active_chats[chat_id] = gemini_client.aio.chats.create(
+                        model=MODEL_NAME,
+                        config=CHAT_CONFIG,
+                        history=saved_history,
+                    )
 
-        except Exception as e:
-            print(f"Fehler beim Erstellen des Threads oder Senden an Gemini: {e}")
-            await message.reply("Entschuldigung, ich konnte den Thread nicht starten oder Gemini nicht erreichen.")
-        return # Wichtig: Beende die Funktion hier
+                chat = active_chats[chat_id]
+                response = await chat.send_message(user_input)
+                reply_text = (response.text or "").strip()
 
-    # 3. PRÜFUNG: Ist dies eine laufende Konversation in einem Thread?
-    # Wir prüfen, ob die Nachrichten-ID in unserem "active_chats" Wörterbuch gespeichert ist.
-    if message.channel.id in active_chats:
-        chat_session = active_chats[message.channel.id]
-        
-        try:
-            # Sende die Nachricht an die ZUGEHÖRIGE Gemini-Session
-            async with message.channel.typing():
-                response = await asyncio.to_thread(chat_session.send_message, message.clean_content)
-                await message.reply(response.text[:2000]) # Antwortet direkt auf die Nachricht
-                
-        except Exception as e:
-            print(f"Fehler beim Senden an Gemini im Thread {message.channel.id}: {e}")
-            await message.reply("Entschuldigung, bei der Verarbeitung dieser Nachricht ist ein Fehler aufgetreten.")
-        return
+                if not reply_text:
+                    await message.reply("Oh no, my microphone cut out! Try again? 🥺")
+                    return
 
-# --- 4. Bot starten ---
-try:
-    discord_client.run(DISCORD_TOKEN)
-except discord.errors.LoginFailure:
-    print("Fehler: Discord-Login fehlgeschlagen. Ist der DISCORD_TOKEN korrekt?")
-except Exception as e:
-    print(f"Ein unerwarteter Fehler ist aufgetreten: {e}")
+                # Erst speichern, wenn Gemini erfolgreich geantwortet hat
+                save_message(chat_id, "user", user_input)
+                save_message(chat_id, "model", reply_text)
+
+                await message.reply(reply_text[:2000])
+            except Exception as e:
+                print(f"Error: {e}")
+                await message.reply("Oh no, my microphone cut out! Try again? 🥺")
+
+
+client.run(DISCORD_TOKEN)
