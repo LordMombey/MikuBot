@@ -2,7 +2,8 @@ import os
 import sqlite3
 import discord
 from google import genai
-from google.genai import chats, types
+from google.genai import types
+from google.genai.chats import AsyncChat
 from dotenv import load_dotenv
 
 # Umgebungsvariablen laden
@@ -22,7 +23,7 @@ MAX_HISTORY_MESSAGES = 40  # Begrenzt geladene Nachrichten pro Kanal
 
 
 # --- SQLite-Hilfsfunktionen ---
-def init_db():
+def init_db() -> None:
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             """
@@ -40,7 +41,7 @@ def init_db():
         )
 
 
-def save_message(channel_id: int, role: str, content: str):
+def save_message(channel_id: int, role: str, content: str) -> None:
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             "INSERT INTO messages (channel_id, role, content) VALUES (?, ?, ?)",
@@ -69,13 +70,14 @@ def load_history(
     while rows and rows[0][0] != "user":
         rows.pop(0)
 
-    return [
-        types.Content(role=role, parts=[types.Part.from_text(text=content)])
+    history: list[types.ContentOrDict] = [
+        {"role": str(role), "parts": [{"text": str(content)}]}
         for role, content in rows
     ]
+    return history
 
 
-def clear_history(channel_id: int):
+def clear_history(channel_id: int) -> None:
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM messages WHERE channel_id = ?", (channel_id,))
 
@@ -85,19 +87,19 @@ gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 MODEL_NAME = "gemini-2.5-flash"
 
-CHAT_CONFIG = types.GenerateContentConfig(
-    temperature=0.9,
-    max_output_tokens=300,
-    system_instruction=(
+CHAT_CONFIG: types.GenerateContentConfigDict = {
+    "temperature": 0.9,
+    "max_output_tokens": 300,
+    "system_instruction": (
         "You are Hatsune Miku, the world-famous virtual pop star and Vocaloid! "
         "You are energetic, cheerful, and love singing, music, and your fans. "
         "You also love leeks (negi). Use cute emoticons like (｡♥‿♥｡), ♪, and ✨. "
         "Keep your responses concise, friendly, and in character. Never break character."
     ),
-)
+}
 
 # Cache für aktive Sessions (wird beim Neustart aus SQLite befüllt)
-active_chats: dict[int, chats.AsyncChat] = {}
+active_chats: dict[int, AsyncChat] = {}
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -105,13 +107,13 @@ client = discord.Client(intents=intents)
 
 
 @client.event
-async def on_ready():
+async def on_ready() -> None:
     init_db()
     print(f"♪ Miku is online! Logged in as {client.user} (DB: {DB_PATH}) ♪")
 
 
 @client.event
-async def on_message(message: discord.Message):
+async def on_message(message: discord.Message) -> None:
     if client.user is None or message.author == client.user:
         return
 
