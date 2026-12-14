@@ -1,14 +1,6 @@
-# Environment variables
 .env
 *.db
-
-# Python cache & virtual environments
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-env/
-
-# Editor settings
 .vscode/
+venv/
+__pycache__/
 
